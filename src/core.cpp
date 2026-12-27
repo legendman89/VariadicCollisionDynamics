@@ -1,5 +1,6 @@
-#include "manager.hpp"
+#include "step.hpp"
 #include "havok.hpp"
+#include "manager.hpp"
 #include "settings.hpp"
 #include "dynamics.hpp"
 #include "posefixes.hpp"
@@ -253,6 +254,9 @@ bool Manager::SetConvexShape(const RE::Actor* a_actor,
 
     auto& state = convexShapeStates[formID];
     if (state.controller != a_controller || (state.currentShape && state.currentShape != convex.convexShape)) {
+        if (state.controller && !a_actor->IsPlayerRef()) {
+            Step::ClearNPCCenter(formID, state.controller);
+        }
         state = {};
     }
     if (!CacheConvexShapeState(formID, a_controller, convex.convexShape, state)) {
@@ -351,7 +355,14 @@ bool Manager::SetConvexShape(const RE::Actor* a_actor,
         logger::warn("Convex replacement failed [{:08X}] [{}]: newly constructed shape released", formID, a_name ? a_name : "Unknown");
         return false;
     }
+    
     state.currentShape = newShape;
+    if (a_actor->IsPlayerRef()) {
+        Step::SetPlayerCenter(a_controller, newShape, sideOffset, forwardOffset);
+    }
+    else if (Settings::GetSettings().enableNPCDynamics) {
+        Step::SetNPCCenter(formID, a_controller, newShape, sideOffset, forwardOffset);
+    }
 
     return true;
 }

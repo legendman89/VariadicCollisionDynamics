@@ -15,31 +15,67 @@
 #include <CLibUtilsQTR/Hooks.hpp>
 #include <array>
 #include <cmath>
+#include <cstring>
+#include <intrin.h>
+#include <utility>
 
 using namespace Hook; 
 using namespace DebugAPI_IMPL;
 
-void CharacterProxyProcessConstraints::thunk(
-	RE::bhkCharProxyController* a_this,
-	const RE::hkpCharacterProxy* a_proxy,
-	const RE::hkArray<RE::hkpRootCdPoint>& a_manifold,
-	RE::hkpSimplexSolverInput& a_input)
+bool NativeStepPosition::EvaluateStep(RE::bhkCharacterController* a_controller, const RE::hkpRootCdPoint& a_contact)
 {
-	if (!a_this || !a_proxy || !StepConstraints::IsManagedCharacter(a_this)) {
-		func(a_this, a_proxy, a_manifold, a_input);
+	const StepEvaluation evaluation(a_controller, a_contact);
+	return evaluateStep(a_controller, a_contact);
+}
+
+void NativeStepPosition::GetPosition(const RE::bhkCharacterController* a_controller, RE::hkVector4& a_position, bool a_applyCenterOffset)
+{
+	// Preserve the original position for every caller except the evaluator own center read.
+	getPosition(a_controller, a_position, a_applyCenterOffset);
+	if (const auto* contact = GetStepContact(a_controller, a_applyCenterOffset, _ReturnAddress())) {
+		Step::AdjustPosition(a_controller, a_position, *contact);
+	}
+}
+
+void NativeStepPosition::GetRigidBodyPosition(const RE::bhkCharacterController* a_controller, RE::hkVector4& a_position, bool a_applyCenterOffset)
+{
+	getRigidBodyPosition(a_controller, a_position, a_applyCenterOffset);
+	if (const auto* contact = GetStepContact(a_controller, a_applyCenterOffset, _ReturnAddress())) {
+		Step::AdjustNPCPosition(a_controller, a_position, *contact);
+	}
+}
+
+void NativeStepPosition::Install()
+{
+	const auto version = REL::Module::get().version();
+	if (!IsSupported(version)) {
+		logger::info("Step hooks disabled: unsupported runtime {}.", version.string("."));
 		return;
 	}
 
-	const auto constraintCountBefore = a_input.numConstraints;
-	func(a_this, a_proxy, a_manifold, a_input);
-	StepConstraints::Fix(a_this, a_proxy, a_manifold, a_input, constraintCountBefore);
-}
+	// SE and VR share the first layout. AE uses the second.
+	evaluateStep = kEvaluateStep;
+	const auto positionCall = evaluateStep.address() + REL::Relocate(0x12F, 0x126);
+	if (!REL::verify_code(positionCall, kPositionCall)) {
+		logger::warn("Step hooks skipped: unexpected position call in the step evaluator.");
+		return;
+	}
+	
+	auto& trampoline = SKSE::GetTrampoline();
+	if (trampoline.free_size() < kTrampolineSize) {
+		logger::warn("Step hooks skipped: insufficient trampoline space.");
+		return;
+	}
 
-void CharacterProxyProcessConstraints::Install()
-{
-	REL::Relocation<std::uintptr_t> vtable{ RE::VTABLE_bhkCharProxyController[0] };
-	func = vtable.write_vfunc(0x01, thunk);
-	logger::info("Character step compatibility hook installed.");
+	// Both calls share one trampoline. The controller base is secondary only on the proxy.
+	positionReturnAddress = positionCall + kPositionCall.size();
+	trampoline.write_call<5>(kProcessConstraints.address() + REL::Relocate(0x56B, 0x545), EvaluateStep);
+	getPosition = REL::Relocation<uintptr_t>(RE::bhkCharProxyController::VTABLE[1]).write_vfunc(kPositionSlot, GetPosition);
+	logger::info("Player step hooks installed ({}).", version.string("."));
+
+	trampoline.write_call<5>(kProcessActualPoints.address() + REL::Relocate(0x353, 0x367), EvaluateStep);
+	getRigidBodyPosition = REL::Relocation<uintptr_t>(RE::bhkCharRigidBodyController::VTABLE[0]).write_vfunc(kPositionSlot, GetRigidBodyPosition);
+	logger::info("NPC rigid-body step hooks installed ({}).", version.string("."));
 }
 
 void PlayerUpdate::thunk(RE::PlayerCharacter* player, float delta) {
@@ -654,7 +690,7 @@ void AdmitAnimationHook::Install()
 void Hook::Install() {
 	SKSE::AllocTrampoline(1 << 8);
 
-	CharacterProxyProcessConstraints::Install();
+	NativeStepPosition::Install();
 
 	CameraLinearCastHook::Install();
 

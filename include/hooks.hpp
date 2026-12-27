@@ -1,18 +1,72 @@
 #pragma once
 
+#include <array>
+
 namespace Hook {
 
-    struct CharacterProxyProcessConstraints
+    // This allows the evaluator to read the contact's position and normal for step correction.
+    struct StepEvaluation
     {
-        static void thunk(
-            RE::bhkCharProxyController* a_this,
-            const RE::hkpCharacterProxy* a_proxy,
-            const RE::hkArray<RE::hkpRootCdPoint>& a_manifold,
-            RE::hkpSimplexSolverInput& a_input);
+        StepEvaluation(RE::bhkCharacterController* a_controller, const RE::hkpRootCdPoint& a_contact) :
+            controller(a_controller), contact(a_contact), previous(current)
+        {
+            current = this;
+        }
 
-        static inline REL::Relocation<decltype(thunk)> func;
+        ~StepEvaluation() { current = previous; }
+
+        StepEvaluation(const StepEvaluation&) = delete;
+
+        StepEvaluation& operator=(const StepEvaluation&) = delete;
+
+        const RE::bhkCharacterController* controller;
+
+        const RE::hkpRootCdPoint& contact;
+
+        const StepEvaluation* previous;
+
+        static inline thread_local const StepEvaluation* current{};
+    };
+
+    struct NativeStepPosition
+    {
+        using PositionFunction = void(const RE::bhkCharacterController*, RE::hkVector4&, bool);
+
+        // Address Library IDs for SE and AE, followed by the VR offset.
+        static constexpr REL::VariantID kProcessConstraints{ 77244, 79130, 0xE44090 };
+        static constexpr REL::VariantID kProcessActualPoints{ 77306, 79186, 0xE466A0 };
+        static constexpr REL::VariantID kEvaluateStep{ 76467, 78310, 0xE17C10 };
+        static constexpr size_t kPositionSlot = 2;
+        static constexpr size_t kTrampolineSize = 14;  // SKSE indirect jump and target pointer
+        static constexpr std::array<uint8_t, 3> kPositionCall{ 0xFF, 0x50, kPositionSlot * sizeof(void*) };  // GetPositionImpl via the controller vtable
+
+        static bool EvaluateStep(RE::bhkCharacterController* a_controller, const RE::hkpRootCdPoint& a_contact);
+
+        static void GetPosition(const RE::bhkCharacterController* a_controller, RE::hkVector4& a_position, bool a_applyCenterOffset);
+
+        static void GetRigidBodyPosition(const RE::bhkCharacterController* a_controller, RE::hkVector4& a_position, bool a_applyCenterOffset);
 
         static void Install();
+
+        static inline bool IsSupported(const REL::Version& a_version)
+        {
+            return a_version == SKSE::RUNTIME_SSE_1_5_97 || a_version == SKSE::RUNTIME_VR_1_4_15 ||
+                   a_version == SKSE::RUNTIME_SSE_1_6_640 || a_version == SKSE::RUNTIME_SSE_1_6_1170 || a_version == SKSE::RUNTIME_SSE_1_7_104;
+        }
+
+        static inline const RE::hkpRootCdPoint* GetStepContact(const RE::bhkCharacterController* a_controller, bool a_applyCenterOffset, const void* a_returnAddress)
+        {
+            if (!a_applyCenterOffset || reinterpret_cast<uintptr_t>(a_returnAddress) != positionReturnAddress) {
+                return nullptr;
+            }
+
+            const auto* evaluation = StepEvaluation::current;
+            return evaluation && evaluation->controller == a_controller ? &evaluation->contact : nullptr;
+        }
+
+        static inline REL::Relocation<decltype(EvaluateStep)> evaluateStep;
+        static inline REL::Relocation<PositionFunction> getPosition, getRigidBodyPosition;
+        static inline uintptr_t positionReturnAddress{};
     };
 
     struct PlayerUpdate {

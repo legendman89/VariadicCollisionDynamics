@@ -6,6 +6,7 @@
 #include "plugin.hpp"
 #include "posefixes.hpp"
 #include "settings.hpp"
+#include "step.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -40,6 +41,8 @@ void Manager::ClearLoadedPresets()
 
 void Manager::ClearRuntimeState()
 {
+    Step::ClearPlayerCenter();
+    Step::ClearNPCCenters();
     bumperAnchorStates.clear();
     convexShapeStates.clear();
     actorStates.clear();
@@ -47,16 +50,24 @@ void Manager::ClearRuntimeState()
     missingBumperWarnings.clear();
 }
 
-void Manager::ClearActorRuntimeState(const RE::FormID& a_formID)
+void Manager::ClearActorRuntimeState(const RE::Actor& a_actor)
 {
-    bumperAnchorStates.erase(a_formID);
-    convexShapeStates.erase(a_formID);
-    actorStates.erase(a_formID);
-    actorVanillaCollisionData.erase(a_formID);
+    if (a_actor.IsPlayerRef()) {
+        Step::ClearPlayerCenter();
+    }
+
+    const auto formID = a_actor.GetFormID();
+    ClearActorTransientState(formID);
+    convexShapeStates.erase(formID);
+    actorVanillaCollisionData.erase(formID);
 }
 
 void Manager::ClearActorTransientState(const RE::FormID& a_formID)
 {
+    const auto it = convexShapeStates.find(a_formID);
+    if (it != convexShapeStates.end()) {
+        Step::ClearNPCCenter(a_formID, it->second.controller);
+    }
     bumperAnchorStates.erase(a_formID);
     actorStates.erase(a_formID);
 }

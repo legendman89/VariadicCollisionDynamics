@@ -1,8 +1,9 @@
-#include "dynamics.hpp"
+#include "step.hpp"
 #include "helper.hpp"
 #include "logger.hpp"
-#include "posefixes.hpp"
 #include "settings.hpp"
+#include "dynamics.hpp"
+#include "posefixes.hpp"
 #include "transformations.hpp"
 
 
@@ -230,7 +231,7 @@ namespace Dynamics {
 		const auto* name = a_actor->GetDisplayFullName();
 
 		if (actorState && actorState->controller != controller) {
-			VCD::Manager::GetSingleton().ClearActorRuntimeState(formID);
+			VCD::Manager::GetSingleton().ClearActorRuntimeState(*a_actor);
 		}
 		if (poseFlags.isSitting && !actorState) {
 			logger::debug("NPC: {} [{:08X}] first tracked while sitting", name ? name : "Actor", formID);
@@ -577,6 +578,7 @@ namespace Dynamics {
 			}
 		}
 
+		Step::ClearNPCCenters();
 		state.actors.clear();
 		state.nearbyActors.clear();
 	}

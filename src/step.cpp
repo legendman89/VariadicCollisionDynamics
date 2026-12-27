@@ -1,272 +1,152 @@
 #include "step.hpp"
-#include "helper.hpp"
-#include "dynamics.hpp"
 
-#include <algorithm>
-#include <chrono>
 #include <cmath>
-#include <limits>
 
-
-StepConstraints::GroundHeightCache& StepConstraints::GetGroundHeightCache(const RE::bhkCharProxyController* a_controller)
+void Step::SetPlayerCenter(RE::bhkCharacterController* a_controller, const RE::hkpShape* a_convex, float a_side, float a_forward)
 {
-	if (auto* cache = FindGroundHeightCache(a_controller)) {
-		return *cache;
-	}
+	// Only track a successful player rebuild that moved the convex behind its native center.
+	const auto* controller = a_controller && a_forward < 0.0F ? skyrim_cast<RE::bhkCharProxyController*>(a_controller) : nullptr;
+	const auto* proxy = controller ? controller->GetCharacterProxy() : nullptr;
+	auto& center = GetPlayerStepCenter();
 
-	auto& caches = GetGroundHeightCaches();
-	for (auto& cache : caches) {
-		if (!cache.controller) {
-			cache.controller = a_controller;
-			return cache;
-		}
-	}
-
-	static std::size_t nextGroundHeightCache = 0;
-	auto& cache = caches[nextGroundHeightCache];
-	nextGroundHeightCache = (nextGroundHeightCache + 1) % caches.size();
-	cache = {};
-	cache.controller = a_controller;
-	return cache;
+	std::lock_guard lock(center.mutex);
+	center.controller = proxy ? a_controller : nullptr;
+	center.phantom = proxy ? proxy->shapePhantom : nullptr;
+	center.convex = proxy ? a_convex : nullptr;
+	center.side = a_side;
+	center.forward = a_forward;
 }
 
-void StepConstraints::UpdateGroundHeightCache(const RE::bhkCharProxyController* a_controller, const float a_groundHeight)
+void Step::SetNPCCenter(RE::FormID a_formID, RE::bhkCharacterController* a_controller, const RE::hkpShape* a_convex, float a_side, float a_forward)
 {
-	auto& cache = GetGroundHeightCache(a_controller);
-	cache.height = a_groundHeight;
-	cache.updatedAt = std::chrono::steady_clock::now();
+	// Resolve the body during the rebuild, never through an actor lookup in the physics callback.
+	const auto* controller = a_controller && a_forward < 0.0F ? skyrim_cast<RE::bhkCharRigidBodyController*>(a_controller) : nullptr;
+	const auto* body = controller ? controller->GetRigidBody() : nullptr;
+	auto& cache = GetNPCStepCache();
+
+	std::unique_lock lock(cache.mutex);
+	if (!body || !a_convex) {
+		cache.centers.erase(a_controller);
+		return;
+	}
+
+	auto& center = cache.centers[a_controller];
+	center.body = body;
+	center.convex = a_convex;
+	center.formID = a_formID;
+	center.bodyID = body->uid;
+	center.side = a_side;
+	center.forward = a_forward;
 }
 
-bool StepConstraints::GetCachedGroundHeight(const RE::bhkCharProxyController* a_controller, float& a_groundHeight)
+// Skyrim native step evaluation was identified via Ghidra.
+bool Step::NeedsCorrection(const RE::hkVector4& a_position, const RE::hkpRootCdPoint& a_contact, RE::hkpWorldObject::BroadPhaseType a_type)
 {
-	const auto* cache = FindGroundHeightCache(a_controller);
-	if (!cache) {
+	// Only consider static ledges within the player tested range of contact normals.
+	const auto* self = a_contact.rootCollidableA;
+	const auto& normal = a_contact.contact.separatingNormal;
+	const auto normalZ = normal.quad.m128_f32[2];
+	if (!self || self->broadPhaseHandle.type != static_cast<int8_t>(a_type) ||
+		!IsStaticStepSurface(a_contact.rootCollidableB) || !(normalZ >= kMinimumStepContactNormalZ && normalZ < kMaximumStepContactNormalZ)) {
 		return false;
 	}
 
-	const auto age = std::chrono::steady_clock::now() - cache->updatedAt;
-	if (age < std::chrono::steady_clock::duration::zero() || age > StepConstraints::kGroundHeightCacheLifetime) {
+	// If Skyrim already sees the contact on the approach side, leave its calculation alone.
+	const auto& point = a_contact.contact.position.quad;
+	const auto& position = a_position.quad;
+	const auto dot = (position.m128_f32[0] - point.m128_f32[0]) * normal.quad.m128_f32[0] +
+					 (position.m128_f32[1] - point.m128_f32[1]) * normal.quad.m128_f32[1];
+	return dot < 0.0F;
+}
+
+// The player controller uses a shape phantom for collision detection.
+void Step::AdjustPosition(const RE::bhkCharacterController* a_controller, RE::hkVector4& a_position, const RE::hkpRootCdPoint& a_contact)
+{
+	if (!NeedsCorrection(a_position, a_contact, RE::hkpWorldObject::BroadPhaseType::kPhantom)) {
+		return;
+	}
+
+	const auto* self = a_contact.rootCollidableA;
+	auto& center = GetPlayerStepCenter();
+	std::unique_lock lock(center.mutex, std::try_to_lock);
+	if (!lock.owns_lock() || center.controller != a_controller || !center.phantom || self->GetOwner() != center.phantom || !center.convex) {
+		return;
+	}
+	const auto* root = self->GetShape();
+	if (!root || root->type != RE::hkpShapeType::kList) {
+		return;
+	}
+	const auto* list = static_cast<const RE::hkpListShape*>(root);
+	
+	// Only the convex was active in the verified two-child layout. An active bumper makes the source ambiguous.
+	if (list->childInfo.size() != 2 || !list->childInfo.data() || (list->enabledChildren[0] & 3U) != 1U || list->childInfo[0].shape != center.convex) {
+		return;
+	}
+
+	ApplyOffset(a_position, a_contact.contact, center.phantom->motionState.transform.rotation, center.side, center.forward);
+}
+
+bool Step::IsNPCConvexContact(const RE::hkpRootCdPoint& a_contact, const NPCStepCenter& a_center)
+{
+	// ProcessActualPoints puts the character on side A, even when Havok supplied it on side B.
+	const auto* self = a_contact.rootCollidableA;
+	if (!self || !a_center.body || self->GetOwner() != a_center.body || !a_center.convex || a_center.body->uid != a_center.bodyID) {
 		return false;
 	}
 
-	a_groundHeight = cache->height;
-	return true;
-}
-
-RE::MATERIAL_ID StepConstraints::GetContactMaterial(const RE::hkpCollidable* a_collidable, const RE::hkpShapeKey& a_shapeKey)
-{
-	if (!a_collidable) {
-		return RE::MATERIAL_ID::kNone;
-	}
-
-	const auto* shape = a_collidable->GetShape();
-	if (!shape || !shape->userData) {
-		return RE::MATERIAL_ID::kNone;
-	}
-
-	if (a_shapeKey == RE::HK_INVALID_SHAPE_KEY) {
-		return shape->userData->materialID;
-	}
-
-	return shape->userData->GetMaterialID(a_shapeKey);
-}
-
-bool StepConstraints::IsManagedCharacter(const RE::bhkCharProxyController* a_controller)
-{
-	if (!a_controller) {
-		return false;
-	}
-
-	const auto* characterController = static_cast<const RE::bhkCharacterController*>(a_controller);
-	auto* player = RE::PlayerCharacter::GetSingleton();
-	if (player && player->GetCharController() == characterController) {
+	const auto* root = self->GetShape();
+	if (root == a_center.convex) {
 		return true;
 	}
 
-	auto& npcState = Dynamics::GetNPCDynamicsState();
-	for (auto& actorState : npcState.actors) {
-		if (actorState.controller != characterController) {
-			continue;
-		}
-
-		auto actorPtr = actorState.actor.get();
-		auto* actor = actorPtr.get();
-		if (actor && actor->GetCharController() == characterController) {
-			return true;
-		}
+	if (!root || root->type != RE::hkpShapeType::kList) {
+		return false;
 	}
 
-	return false;
+	// A missing shape key is safe only when the rebuilt convex is the sole enabled child.
+	const auto* list = static_cast<const RE::hkpListShape*>(root);
+	if (list->childInfo.size() != 2 || !list->childInfo.data() || list->childInfo[0].shape != a_center.convex) {
+		return false;
+	}
+	const auto enabled = list->enabledChildren[0] & 3U;
+	return (enabled & 1U) && (a_contact.shapeKeyA == 0 || (a_contact.shapeKeyA == RE::HK_INVALID_SHAPE_KEY && enabled == 1U));
 }
 
-bool StepConstraints::Fix(
-	RE::bhkCharProxyController* a_controller,
-	const RE::hkpCharacterProxy* a_proxy,
-	const RE::hkArray<RE::hkpRootCdPoint>& a_manifold,
-	RE::hkpSimplexSolverInput& a_input,
-	const std::int32_t a_constraintCountBefore)
+void Step::AdjustNPCPosition(const RE::bhkCharacterController* a_controller, RE::hkVector4& a_position, const RE::hkpRootCdPoint& a_contact)
 {
-	if (!a_controller || !a_proxy || !a_proxy->shapePhantom || !a_input.constraints) {
-		return false;
+	if (!NeedsCorrection(a_position, a_contact, RE::hkpWorldObject::BroadPhaseType::kEntity)) {
+		return;
 	}
 
-	const auto worldScale = RE::bhkWorld::GetWorldScale();
-	if (!std::isfinite(worldScale) || worldScale <= 0.0F) {
-		return false;
+	// Never block a physics worker on a rebuild or another actor step evaluation.
+	auto& cache = GetNPCStepCache();
+	std::shared_lock lock(cache.mutex, std::try_to_lock);
+	if (!lock.owns_lock()) {
+		return;
+	}
+	const auto it = cache.centers.find(a_controller);
+	if (it == cache.centers.end() || !IsNPCConvexContact(a_contact, it->second)) {
+		return;
 	}
 
-	const auto* characterCollidable = a_proxy->shapePhantom->GetCollidable();
-	if (!characterCollidable) {
-		return false;
+	// Read the live contact body only after matching the owner and rebuilt shape.
+	const auto& center = it->second;
+	ApplyOffset(a_position, a_contact.contact, center.body->motion.motionState.transform.rotation, center.side, center.forward);
+}
+
+void Step::ApplyOffset(RE::hkVector4& a_position, const RE::hkContactPoint& a_contact, const RE::hkRotation& a_rotation, float a_side, float a_forward)
+{
+	// Rotate the rebuild displacement in Havok units. Change only the evaluator local X/Y.
+	auto& position = a_position.quad;
+	const auto& point = a_contact.position.quad;
+	const auto& normal = a_contact.separatingNormal;
+	const auto dx = a_rotation.col0.quad.m128_f32[0] * a_side + a_rotation.col1.quad.m128_f32[0] * a_forward;
+	const auto dy = a_rotation.col0.quad.m128_f32[1] * a_side + a_rotation.col1.quad.m128_f32[1] * a_forward;
+	const auto x = position.m128_f32[0] + dx;
+	const auto y = position.m128_f32[1] + dy;
+	const auto corrected = (x - point.m128_f32[0]) * normal.quad.m128_f32[0] + (y - point.m128_f32[1]) * normal.quad.m128_f32[1];
+	if (std::isfinite(corrected) && corrected > 0.0F) {
+		position.m128_f32[0] = x;
+		position.m128_f32[1] = y;
 	}
-
-	const auto supported = a_controller->surfaceInfo.supportedState.underlying() ==
-		static_cast<std::uint32_t>(RE::hkpSurfaceInfo::SupportedState::kSupported);
-	if (!supported) {
-		InvalidateGroundHeightCache(a_controller);
-		return false;
-	}
-
-	// Refresh the latest reliable ground height before checking for a step attempt.
-	auto groundHeight = std::numeric_limits<float>::max();
-	for (std::int32_t index = 0; index < a_manifold.size(); ++index) {
-		const auto& point = a_manifold[index];
-		if (point.rootCollidableA != characterCollidable || !IsStaticStepSurface(point.rootCollidableB)) {
-			continue;
-		}
-
-		const auto characterMaterial = GetContactMaterial(characterCollidable, point.shapeKeyA);
-		const auto normalZ = point.contact.separatingNormal.quad.m128_f32[2];
-		if (VCD::IsCharacterBumperMaterial(characterMaterial) && normalZ >= kMinimumGroundNormalZ) {
-			groundHeight = std::min(groundHeight, point.contact.position.quad.m128_f32[2]);
-		}
-	}
-
-	auto usedCachedGroundHeight = false;
-	if (groundHeight != std::numeric_limits<float>::max()) {
-		UpdateGroundHeightCache(a_controller, groundHeight);
-	}
-	else if (GetCachedGroundHeight(a_controller, groundHeight)) {
-		usedCachedGroundHeight = true;
-	}
-	else {
-		return false;
-	}
-
-	// Preserve the last valid ground while vanilla is actively completing a step.
-	const auto tryStep = a_controller->flags.any(RE::CHARACTER_FLAGS::kTryStep);
-	if (tryStep && usedCachedGroundHeight) {
-		UpdateGroundHeightCache(a_controller, groundHeight);
-	}
-
-	// Only correct after vanilla appended a blocker while the character moves horizontally.
-	if (tryStep ||
-		a_constraintCountBefore <= 0 || a_input.numConstraints <= a_constraintCountBefore ||
-		StepConstraints::GetHorizontalLengthSquared(a_input.velocity) <= 0.01F) {
-		return false;
-	}
-
-	// Track the strongest valid step contact and its matching solver constraints.
-	const auto minimumStepHeight = kMinimumStepHeight * worldScale;
-	const auto maximumStepHeight = kMaximumStepHeight * worldScale;
-	auto bestMovementDot = -kMinimumMovementIntoObstacle;
-	auto selectedContactIndex = -1;
-	auto selectedConstraintIndex = -1;
-	auto selectedBlockerIndex = -1;
-
-	// Search static contacts for an obstacle that is low and sloped enough to step onto.
-	for (std::int32_t contactIndex = 0; contactIndex < a_manifold.size(); ++contactIndex) {
-		const auto& point = a_manifold[contactIndex];
-		if (point.rootCollidableA != characterCollidable || !IsStaticStepSurface(point.rootCollidableB)) {
-			continue;
-		}
-
-		const auto& normal = point.contact.separatingNormal;
-		const auto normalZ = normal.quad.m128_f32[2];
-		const auto horizontalNormalLengthSquared = StepConstraints::GetHorizontalLengthSquared(normal);
-		if (normalZ < kMinimumStepContactNormalZ || normalZ >= kMaximumStepContactNormalZ ||
-			horizontalNormalLengthSquared <= 0.01F) {
-			continue;
-		}
-
-		// Reject contacts outside Skyrim's usable step-height range.
-		const auto stepHeight = point.contact.position.quad.m128_f32[2] - groundHeight;
-		if (stepHeight < minimumStepHeight || stepHeight > maximumStepHeight) {
-			continue;
-		}
-
-		const auto movementDot = StepConstraints::GetHorizontalDot(a_input.velocity, normal);
-		if (movementDot >= bestMovementDot) {
-			continue;
-		}
-
-		auto matchingConstraintIndex = -1;
-		auto bestConstraintDot = kConstraintNormalMatch;
-		for (std::int32_t constraintIndex = 0; constraintIndex < a_constraintCountBefore; ++constraintIndex) {
-			const auto constraintDot = normal.Dot3(a_input.constraints[constraintIndex].plane);
-			if (constraintDot > bestConstraintDot) {
-				bestConstraintDot = constraintDot;
-				matchingConstraintIndex = constraintIndex;
-			}
-		}
-		if (matchingConstraintIndex < 0) {
-			continue;
-		}
-
-		// Find the horizontal blocker vanilla appended for the same obstacle.
-		const auto horizontalNormalLength = std::sqrt(horizontalNormalLengthSquared);
-		auto matchingBlockerIndex = -1;
-		for (std::int32_t blockerIndex = a_constraintCountBefore; blockerIndex < a_input.numConstraints; ++blockerIndex) {
-			const auto& blockerPlane = a_input.constraints[blockerIndex].plane;
-			const auto blockerHorizontalLength = std::sqrt(StepConstraints::GetHorizontalLengthSquared(blockerPlane));
-			if (std::abs(blockerPlane.quad.m128_f32[2]) > 0.001F || blockerHorizontalLength <= 0.01F) {
-				continue;
-			}
-
-			const auto blockerMatch = StepConstraints::GetHorizontalDirectionMatch(normal, blockerPlane, horizontalNormalLength, blockerHorizontalLength);
-			if (blockerMatch >= kConstraintNormalMatch) {
-				matchingBlockerIndex = blockerIndex;
-				break;
-			}
-		}
-		if (matchingBlockerIndex < 0) {
-			continue;
-		}
-
-		// Keep the best fully matched contact for correction after the scan.
-		bestMovementDot = movementDot;
-		selectedContactIndex = contactIndex;
-		selectedConstraintIndex = matchingConstraintIndex;
-		selectedBlockerIndex = matchingBlockerIndex;
-	}
-
-	// Leave vanilla's solver result unchanged unless every required match was found.
-	if (selectedContactIndex < 0 || selectedConstraintIndex < 0 || selectedBlockerIndex < 0) {
-		return false;
-	}
-
-	// Tilt the matched contact plane upward and remove friction so vanilla can step over it.
-	// This mirrors the plane values Skyrim uses for native step handling.
-	auto& stepConstraint = a_input.constraints[selectedConstraintIndex];
-	const auto planeX = stepConstraint.plane.quad.m128_f32[0];
-	const auto planeY = stepConstraint.plane.quad.m128_f32[1];
-	const auto inverseLength = 1.0F / std::sqrt(StepConstraints::GetHorizontalLengthSquared(stepConstraint.plane) + 1.0F);
-	stepConstraint.plane.quad.m128_f32[0] = planeX * inverseLength;
-	stepConstraint.plane.quad.m128_f32[1] = planeY * inverseLength;
-	stepConstraint.plane.quad.m128_f32[2] = inverseLength;
-	stepConstraint.plane.quad.m128_f32[3] *= inverseLength;
-	stepConstraint.staticFriction = 0.0F;
-	stepConstraint.dynamicFriction = 0.0F;
-	stepConstraint.extraUpStaticFriction = 0.0F;
-	stepConstraint.extraDownStaticFriction = 0.0F;
-
-	// Remove the redundant horizontal blocker while preserving later constraints.
-	for (std::int32_t index = selectedBlockerIndex; index < a_input.numConstraints - 1; ++index) {
-		a_input.constraints[index] = a_input.constraints[index + 1];
-	}
-	--a_input.numConstraints;
-
-	// Hand the corrected constraints back to Skyrim's native step-up path.
-	a_controller->flags.set(RE::CHARACTER_FLAGS::kTryStep);
-	return true;
 }

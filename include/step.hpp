@@ -2,71 +2,67 @@
 
 #include "plugin.hpp"
 
-#include <array>
-#include <chrono>
+#include <mutex>
+#include <shared_mutex>
+#include <unordered_map>
 
-namespace StepConstraints
+namespace Step
 {
-	inline constexpr float kMinimumStepHeight = 0.25F;
-	inline constexpr float kMaximumStepHeight = 40.0F;
-	inline constexpr float kMinimumGroundNormalZ = 0.7F;
+
 	inline constexpr float kMinimumStepContactNormalZ = 0.25F;
 	inline constexpr float kMaximumStepContactNormalZ = 0.7F;
-	inline constexpr float kMinimumMovementIntoObstacle = 0.1F;
-	inline constexpr float kConstraintNormalMatch = 0.995F;
-	inline constexpr std::chrono::milliseconds kGroundHeightCacheLifetime{ 500 };
-	inline constexpr std::size_t kMaximumGroundHeightCaches = 65;
 
-	struct GroundHeightCache
+	struct PlayerStepCenter
 	{
-		const RE::bhkCharProxyController* controller{ nullptr };
-		float height{ 0.0F };
-		std::chrono::steady_clock::time_point updatedAt{};
+		std::mutex mutex;
+		const RE::bhkCharacterController* controller{ nullptr };
+		const RE::hkpShapePhantom* phantom{ nullptr };
+		const RE::hkpShape* convex{ nullptr };
+		float side{ 0.0F }, forward{ 0.0F };
 	};
 
-	inline std::array<GroundHeightCache, kMaximumGroundHeightCaches>& GetGroundHeightCaches()
+	struct NPCStepCenter
 	{
-		static std::array<GroundHeightCache, kMaximumGroundHeightCaches> caches{};
-		return caches;
+		const RE::hkpRigidBody* body{ nullptr };
+		const RE::hkpShape* convex{ nullptr };
+		RE::FormID formID{ 0 };
+		uint32_t bodyID{ 0 };
+		float side{ 0.0F }, forward{ 0.0F };
+	};
+
+	struct NPCStepCache
+	{
+		std::shared_mutex mutex;
+		std::unordered_map<const RE::bhkCharacterController*, NPCStepCenter> centers;
+	};
+
+	inline NPCStepCache& GetNPCStepCache()
+	{
+		static NPCStepCache cache{};
+		return cache;
 	}
 
-	inline float GetHorizontalLengthSquared(const float a_x, const float a_y)
+	inline void ClearNPCCenters()
 	{
-		return (a_x * a_x) + (a_y * a_y);
+		auto& cache = GetNPCStepCache();
+		std::unique_lock lock(cache.mutex);
+		cache.centers.clear();
 	}
 
-	inline float GetHorizontalLengthSquared(const RE::hkVector4& a_vector)
+	inline void ClearNPCCenter(RE::FormID a_formID, const RE::bhkCharacterController* a_controller)
 	{
-		return GetHorizontalLengthSquared(a_vector.quad.m128_f32[0], a_vector.quad.m128_f32[1]);
-	}
-
-	inline float GetHorizontalDot(const RE::hkVector4& a_left, const RE::hkVector4& a_right)
-	{
-		return (a_left.quad.m128_f32[0] * a_right.quad.m128_f32[0]) +
-			   (a_left.quad.m128_f32[1] * a_right.quad.m128_f32[1]);
-	}
-
-	inline float GetHorizontalDirectionMatch(const RE::hkVector4& a_left, const RE::hkVector4& a_right, const float a_leftLength, const float a_rightLength)
-	{
-		return GetHorizontalDot(a_left, a_right) / (a_leftLength * a_rightLength);
-	}
-
-	inline GroundHeightCache* FindGroundHeightCache(const RE::bhkCharProxyController* a_controller)
-	{
-		for (auto& cache : GetGroundHeightCaches()) {
-			if (cache.controller == a_controller) {
-				return &cache;
-			}
+		auto& cache = GetNPCStepCache();
+		std::unique_lock lock(cache.mutex);
+		const auto it = cache.centers.find(a_controller);
+		if (it != cache.centers.end() && it->second.formID == a_formID) {
+			cache.centers.erase(it);
 		}
-
-		return nullptr;
 	}
 
-	inline void InvalidateGroundHeightCache(const RE::bhkCharProxyController* a_controller)
+	inline PlayerStepCenter& GetPlayerStepCenter()
 	{
-		if (auto* cache = FindGroundHeightCache(a_controller)) {
-			*cache = {};
-		}
+		static PlayerStepCenter center{};
+		return center;
 	}
 
 	inline bool IsStaticStepSurface(const RE::hkpCollidable* a_collidable)
@@ -74,20 +70,22 @@ namespace StepConstraints
 		return a_collidable && a_collidable->GetCollisionLayer() == RE::COL_LAYER::kStatic;
 	}
 
-	GroundHeightCache& GetGroundHeightCache(const RE::bhkCharProxyController* a_controller);
+	void SetPlayerCenter(RE::bhkCharacterController* a_controller, const RE::hkpShape* a_convex, float a_side, float a_forward);
 
-	void UpdateGroundHeightCache(const RE::bhkCharProxyController* a_controller, float a_groundHeight);
+	void SetNPCCenter(RE::FormID a_formID, RE::bhkCharacterController* a_controller, const RE::hkpShape* a_convex, float a_side, float a_forward);
 
-	bool GetCachedGroundHeight(const RE::bhkCharProxyController* a_controller, float& a_groundHeight);
+	bool NeedsCorrection(const RE::hkVector4& a_position, const RE::hkpRootCdPoint& a_contact, RE::hkpWorldObject::BroadPhaseType a_type);
 
-	RE::MATERIAL_ID GetContactMaterial(const RE::hkpCollidable* a_collidable, const RE::hkpShapeKey& a_shapeKey);
+	bool IsNPCConvexContact(const RE::hkpRootCdPoint& a_contact, const NPCStepCenter& a_center);
 
-	bool IsManagedCharacter(const RE::bhkCharProxyController* a_controller);
+	void ApplyOffset(RE::hkVector4& a_position, const RE::hkContactPoint& a_contact, const RE::hkRotation& a_rotation, float a_side, float a_forward);
 
-	bool Fix(
-		RE::bhkCharProxyController* a_controller,
-		const RE::hkpCharacterProxy* a_proxy,
-		const RE::hkArray<RE::hkpRootCdPoint>& a_manifold,
-		RE::hkpSimplexSolverInput& a_input,
-		std::int32_t a_constraintCountBefore);
+	void AdjustPosition(const RE::bhkCharacterController* a_controller, RE::hkVector4& a_position, const RE::hkpRootCdPoint& a_contact);
+
+	void AdjustNPCPosition(const RE::bhkCharacterController* a_controller, RE::hkVector4& a_position, const RE::hkpRootCdPoint& a_contact);
+
+	inline void ClearPlayerCenter()
+	{
+		SetPlayerCenter(nullptr, nullptr, 0.0F, 0.0F);
+	}
 }
