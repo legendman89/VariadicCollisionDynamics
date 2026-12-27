@@ -10,4 +10,11 @@ vcpkg_from_github(
 # Install codes
 set(CLibUtilsQTR_SOURCE	${SOURCE_PATH}/include/CLibUtilsQTR)
 file(INSTALL ${CLibUtilsQTR_SOURCE} DESTINATION ${CURRENT_PACKAGES_DIR}/include)
+
+# CommonLib now requires a typed menu priority. Keep the overlay above the built-in menus.
+vcpkg_replace_string("${CURRENT_PACKAGES_DIR}/include/CLibUtilsQTR/DrawDebug.hpp"
+    "depthPriority = 127;"
+    "depthPriority = static_cast<RE::UI_DEPTH_PRIORITY>(127);"
+)
+
 vcpkg_install_copyright(FILE_LIST "${SOURCE_PATH}/LICENSE")
