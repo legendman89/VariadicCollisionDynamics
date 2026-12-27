@@ -2,39 +2,47 @@
 
 namespace PoseFixes {
 
-    bool IsLedgeSitting(const RE::Actor* a_actor)
+    VCD::PoseFlags GetPoseFlags(const RE::Actor* a_actor)
     {
+        VCD::PoseFlags pose{};
         if (!a_actor) {
-            return false;
+            return pose;
         }
 
-        const auto furniturePtr = const_cast<RE::Actor*>(a_actor)->GetOccupiedFurniture().get();
-        const auto* furniture = furniturePtr.get();
-        const auto* furnitureBase = furniture ? furniture->GetBaseObject() : nullptr;
-
-        // Gort's unnamed Skyrim.esm seat marker has no runtime idle record.
-        if (furnitureBase && furnitureBase->GetFormID() == 0x000C4827) {
-            return true;
+        pose.isSneaking = a_actor->IsSneaking();
+        const auto* state = a_actor->AsActorState();
+        if (!state) {
+            return pose;
         }
 
-        const auto* highProcess = a_actor->GetHighProcess();
-        const auto* process = a_actor->GetActorRuntimeData().currentProcess;
-        const auto* middleHigh = process ? process->middleHigh : nullptr;
+        const auto idles = GetSittingIdles(*a_actor);
+        const bool sitting = state->IsSitting();
+        RE::FormID seatedMarker{};
+        if (sitting) {
+            const auto* name = VCD::GetOccupiedFurnitureName(a_actor);
+            pose.isGrindstone = IsGrindstoneFurnitureName(name);
 
-        const RE::TESIdleForm* idles[]{ highProcess ? highProcess->currentProcessIdle : nullptr, middleHigh ? middleHigh->furnitureIdle : nullptr };
-        for (const auto* idle : idles) {
-            if (!idle) {
-                continue;
+            // Gort's unnamed Skyrim.esm seat marker has no runtime idle record.
+            const auto furniture = a_actor->GetOccupiedFurniture().get();
+            const auto* base = furniture ? furniture->GetBaseObject() : nullptr;
+            const auto marker = base ? base->GetFormID() : 0;
+            pose.isLedgeSitting = marker == 0x000C4827 || idles.Matches("IdleSitLedgeEnter");
+            pose.isSitting = pose.isLedgeSitting || IsSittingFurnitureName(name);
+
+            // IsSitting() also includes actors who have already requested to stand.
+            if (state->GetSitSleepState() == RE::SIT_SLEEP_STATE::kIsSitting) {
+                seatedMarker = marker;
             }
-
-            const auto* editorID = idle->GetFormEditorID();
-            const auto* eventName = idle->animEventName.c_str();
-            if ((editorID && VCD::ContainsInsensitive(editorID, "IdleSitLedgeEnter")) || (eventName && VCD::ContainsInsensitive(eventName, "IdleSitLedgeEnter"))) {
-                return true;
-            }
         }
 
-        return false;
+        // Only a specific kneeling idle can override the normal state for a stationary NPC.
+        const bool normalNPC = !a_actor->IsPlayerRef() && state->GetSitSleepState() == RE::SIT_SLEEP_STATE::kNormal;
+        if (!pose.isSitting && (sitting || normalNPC) && IsFloorSitting(idles, sitting, seatedMarker) && (!normalNPC || !a_actor->IsMoving())) {
+            pose.isFloorSitting = true;
+            pose.isSitting = true;
+        }
+
+        return pose;
     }
 
 }

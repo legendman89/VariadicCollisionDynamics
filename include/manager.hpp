@@ -118,7 +118,7 @@ namespace VCD {
 
         void ClearRuntimeState();
 
-        void ClearActorRuntimeState(const RE::FormID& a_formID);
+        void ClearActorRuntimeState(const RE::Actor& a_actor);
 
         void ClearActorTransientState(const RE::FormID& a_formID);
 
@@ -264,12 +264,12 @@ namespace VCD {
             }
 
             if (a_state.standingPoint1Z >= a_state.standingPoint2Z) {
-                a_point1Z = a_poseFlags.isChildSittingOnKnees ? 0.0F : sittingCenterlineHeight;
-                a_point2Z = a_poseFlags.isChildSittingOnKnees ? a_state.standingPoint2Z : 0.0F;
+                a_point1Z = a_poseFlags.isFloorSitting ? 0.0F : sittingCenterlineHeight;
+                a_point2Z = a_poseFlags.isFloorSitting ? a_state.standingPoint2Z : 0.0F;
             }
             else {
-                a_point1Z = a_poseFlags.isChildSittingOnKnees ? a_state.standingPoint1Z : 0.0F;
-                a_point2Z = a_poseFlags.isChildSittingOnKnees ? 0.0F : sittingCenterlineHeight;
+                a_point1Z = a_poseFlags.isFloorSitting ? a_state.standingPoint1Z : 0.0F;
+                a_point2Z = a_poseFlags.isFloorSitting ? 0.0F : sittingCenterlineHeight;
             }
 
             return GetCapsuleHeight(a_point1Z, a_point2Z, a_radius);

@@ -7,9 +7,19 @@
 
 namespace PoseFixes {
 
-    bool IsLedgeSitting(const RE::Actor* a_actor);
-
     inline constexpr auto kPoseFixApplyDebounce = std::chrono::milliseconds(250);
+    inline constexpr RE::FormID kSitCrossLeggedMarker = 0x000C4EFD;
+    inline constexpr RE::FormID kSitCrossLeggedMarkerNoSandbox = 0x00108D3C;
+
+    struct SittingIdles
+    {
+        bool Matches(std::string_view a_name) const;
+
+        const RE::TESIdleForm* current{ nullptr };
+        const RE::TESIdleForm* furniture{ nullptr };
+    };
+
+    VCD::PoseFlags GetPoseFlags(const RE::Actor* a_actor);
 
     #define FOREACH_SLIDING_VAR(VAR) \
         VAR(bSliding) \
@@ -51,33 +61,44 @@ namespace PoseFixes {
         return a_name && VCD::ContainsInsensitive(a_name, "grindstone");
     }
 
-    inline const RE::TESIdleForm* GetSittingIdle(const RE::Actor* a_actor)
+    inline SittingIdles GetSittingIdles(const RE::Actor& a_actor)
     {
-        if (!a_actor) {
-            return nullptr;
-        }
-
-        const auto* highProcess = a_actor->GetHighProcess();
-        if (highProcess && highProcess->currentProcessIdle) {
-            return highProcess->currentProcessIdle;
-        }
-
-        const auto* process = a_actor->GetActorRuntimeData().currentProcess;
-        const auto* middleHigh = process ? process->middleHigh : nullptr;
-        return middleHigh ? middleHigh->furnitureIdle : nullptr;
+        const auto* high = a_actor.GetHighProcess();
+        const auto* middleHigh = a_actor.GetMiddleHighProcess();
+        return { high ? high->currentProcessIdle : nullptr, middleHigh ? middleHigh->furnitureIdle : nullptr };
     }
 
-    inline bool IsChildSittingOnKnees(const RE::Actor* a_actor)
+    inline const char* IdleEditorID(const RE::TESIdleForm* a_idle)
     {
-        const auto* idle = GetSittingIdle(a_actor);
-        if (!idle) {
-            return false;
+        const auto* id = a_idle ? a_idle->GetFormEditorID() : nullptr;
+        return id ? id : "";
+    }
+
+    inline const char* IdleEventName(const RE::TESIdleForm* a_idle)
+    {
+        const auto* name = a_idle ? a_idle->animEventName.c_str() : nullptr;
+        return name ? name : "";
+    }
+
+    inline bool SittingIdles::Matches(std::string_view a_name) const
+    {
+        for (const auto* idle : { current, furniture }) {
+            if (idle && (VCD::ContainsInsensitive(IdleEditorID(idle), a_name) || VCD::ContainsInsensitive(IdleEventName(idle), a_name))) {
+                return true;
+            }
         }
 
-        const auto* editorID = idle->GetFormEditorID();
-        const auto* eventName = idle->animEventName.c_str();
-        return (editorID && VCD::ContainsInsensitive(editorID, "ChildSitOnKnees")) ||
-            (eventName && VCD::ContainsInsensitive(eventName, "ChildSitOnKnees"));
+        return false;
+    }
+
+    inline bool IsFloorSitting(const SittingIdles& a_idles, bool a_sitting, RE::FormID a_seatedMarker)
+    {
+        // The occupied marker can outlast the cross-legged entry idle.
+        const bool floorMarker = a_seatedMarker == kSitCrossLeggedMarker || a_seatedMarker == kSitCrossLeggedMarkerNoSandbox;
+        const bool floorPose = a_sitting ?
+            floorMarker || a_idles.Matches("ChildSitOnKnees") || a_idles.Matches("IdleSitCrossLeggedEnter") :
+            a_idles.Matches("ChildSitOnKneesEnter") || a_idles.Matches("IdleChildSitOnKnees");
+        return floorPose && !a_idles.Matches("ChildSitOnKneesExit") && !a_idles.Matches("IdleSitCrossLeggedExit") && !a_idles.Matches("IdleChairExitStart");
     }
 
     inline bool IsSliding(const RE::Actor* a_actor)
@@ -97,29 +118,6 @@ namespace PoseFixes {
 
 #undef DECLARE_SLIDING_VARS
 #undef CHECK_SLIDING_VARS
-    }
-
-    inline VCD::PoseFlags GetPoseFlags(const RE::Actor* a_actor)
-    {
-        VCD::PoseFlags poseFlags{};
-        poseFlags.isSneaking = a_actor && a_actor->IsSneaking();
-
-        const auto* actorState = a_actor ? a_actor->AsActorState() : nullptr;
-        if (!actorState || !actorState->IsSitting()) {
-            return poseFlags;
-        }
-
-        const auto* furnitureName = VCD::GetOccupiedFurnitureName(a_actor);
-        poseFlags.isLedgeSitting = IsLedgeSitting(a_actor);
-        poseFlags.isGrindstone = IsGrindstoneFurnitureName(furnitureName);
-        if (IsSittingFurnitureName(furnitureName)) {
-            poseFlags.isSitting = true;
-            return poseFlags;
-        }
-
-        poseFlags.isChildSittingOnKnees = IsChildSittingOnKnees(a_actor);
-        poseFlags.isSitting = poseFlags.isChildSittingOnKnees || poseFlags.isLedgeSitting;
-        return poseFlags;
     }
 
     inline float GetSittingScale(const RE::Actor* a_actor, const VCD::PoseFlags& a_poseFlags)
@@ -149,7 +147,7 @@ namespace PoseFixes {
 		auto poseFlags = GetPoseFlags(a_actor);
 		if (!settings.fixPlayerSitting) {
 			poseFlags.isSitting = false;
-			poseFlags.isChildSittingOnKnees = false;
+			poseFlags.isFloorSitting = false;
 			poseFlags.isLedgeSitting = false;
 			poseFlags.isGrindstone = false;
 		}
@@ -164,7 +162,7 @@ namespace PoseFixes {
 		auto poseFlags = GetPoseFlags(a_actor);
 		if (!settings.fixNPCSitting) {
 			poseFlags.isSitting = false;
-			poseFlags.isChildSittingOnKnees = false;
+			poseFlags.isFloorSitting = false;
 			poseFlags.isLedgeSitting = false;
 			poseFlags.isGrindstone = false;
 		}

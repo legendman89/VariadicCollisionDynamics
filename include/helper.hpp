@@ -18,7 +18,7 @@ namespace VCD {
     struct PoseFlags
     {
         bool isSitting{ false };
-        bool isChildSittingOnKnees{ false };
+        bool isFloorSitting{ false };
         bool isLedgeSitting{ false };
         bool isGrindstone{ false };
         bool isSneaking{ false };
