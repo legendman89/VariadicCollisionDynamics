@@ -53,14 +53,14 @@ void NativeStepPosition::Install()
 		return;
 	}
 
-	// SE and VR share the first layout. AE uses the second.
+	// SE and VR share the first layout. AE (including GOG 1.6.1179) uses the second.
 	evaluateStep = kEvaluateStep;
 	const auto positionCall = evaluateStep.address() + REL::Relocate(0x12F, 0x126);
 	if (!REL::verify_code(positionCall, kPositionCall)) {
 		logger::warn("Step hooks skipped: unexpected position call in the step evaluator.");
 		return;
 	}
-	
+
 	auto& trampoline = SKSE::GetTrampoline();
 	if (trampoline.free_size() < kTrampolineSize) {
 		logger::warn("Step hooks skipped: insufficient trampoline space.");
@@ -69,13 +69,17 @@ void NativeStepPosition::Install()
 
 	// Both calls share one trampoline. The controller base is secondary only on the proxy.
 	positionReturnAddress = positionCall + kPositionCall.size();
-	trampoline.write_call<5>(kProcessConstraints.address() + REL::Relocate(0x56B, 0x545), EvaluateStep);
-	getPosition = REL::Relocation<uintptr_t>(RE::bhkCharProxyController::VTABLE[1]).write_vfunc(kPositionSlot, GetPosition);
-	logger::info("Player step hooks installed ({}).", version.string("."));
 
-	trampoline.write_call<5>(kProcessActualPoints.address() + REL::Relocate(0x353, 0x367), EvaluateStep);
+	const auto playerCall = kProcessConstraints.address() + REL::Relocate(0x56B, 0x545);
+	const auto npcCall = kProcessActualPoints.address() + REL::Relocate(0x353, 0x367);
+
+	trampoline.write_call<5>(playerCall, EvaluateStep);
+	getPosition = REL::Relocation<uintptr_t>(RE::bhkCharProxyController::VTABLE[1]).write_vfunc(kPositionSlot, GetPosition);
+	logger::info("Player step hooks installed.");
+
+	trampoline.write_call<5>(npcCall, EvaluateStep);
 	getRigidBodyPosition = REL::Relocation<uintptr_t>(RE::bhkCharRigidBodyController::VTABLE[0]).write_vfunc(kPositionSlot, GetRigidBodyPosition);
-	logger::info("NPC rigid-body step hooks installed ({}).", version.string("."));
+	logger::info("NPC rigid-body step hooks installed.");
 }
 
 void PlayerUpdate::thunk(RE::PlayerCharacter* player, float delta) {

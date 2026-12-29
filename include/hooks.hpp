@@ -51,7 +51,8 @@ namespace Hook {
         static inline bool IsSupported(const REL::Version& a_version)
         {
             return a_version == SKSE::RUNTIME_SSE_1_5_97 || a_version == SKSE::RUNTIME_VR_1_4_15 ||
-                   a_version == SKSE::RUNTIME_SSE_1_6_640 || a_version == SKSE::RUNTIME_SSE_1_6_1170 || a_version == SKSE::RUNTIME_SSE_1_7_104;
+                   a_version == SKSE::RUNTIME_SSE_1_6_640 || a_version == SKSE::RUNTIME_SSE_1_6_1170 ||
+                   a_version == SKSE::RUNTIME_SSE_1_6_1179 || a_version == SKSE::RUNTIME_SSE_1_7_104;
         }
 
         static inline const RE::hkpRootCdPoint* GetStepContact(const RE::bhkCharacterController* a_controller, bool a_applyCenterOffset, const void* a_returnAddress)
